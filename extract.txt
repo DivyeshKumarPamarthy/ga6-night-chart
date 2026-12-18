@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Read the exact daily revenue from a saved copy of the GA6 "chart without a CSV" page.
+
+Usage:  python chart_extract.py saved-chart.html > report.json        (needs Pillow)
+
+The page has no CSV. Each point stores a date label, a rounded height ("bucket", one step = $5,000)
+and a small PNG that spells the exact value in pixel digits. This script:
+  1. finds the assignment ID and every point (label + PNG) in the page,
+  2. cuts each PNG into digit glyphs and reads them with known 5x7 digit patterns,
+  3. if a glyph is unknown, groups identical glyphs and works out which digit each group is,
+     using the rule that every value must lie within $2,500 of its bucket height,
+  4. stops unless all 12 values agree with their heights, then prints report.json.
+"""
+import base64
+import io
+import itertools
+import json
+import re
+import sys
+
+from PIL import Image
+
+STEP = 5000
+KNOWN = {  # 5 columns x 7 rows pixel digits seen in earlier charts
+    "01110 10001 10011 10101 11001 10001 01110": 0, "01110 10001 10001 10001 10001 10001 01110": 0,
+    "00100 01100 00100 00100 00100 00100 01110": 1, "01110 10001 00001 00010 00100 01000 11111": 2,
+    "11110 00001 00001 01110 00001 00001 11110": 3, "00010 00110 01010 10010 11111 00010 00010": 4,
+    "11111 10000 10000 11110 00001 00001 11110": 5, "01110 10000 10000 11110 10001 10001 01110": 6,
+    "11111 00001 00010 00100 01000 01000 01000": 7, "01110 10001 10001 01110 10001 10001 01110": 8,
+    "01110 10001 10001 01111 00001 00001 01110": 9,
+}
+
+
+def trim(key):
+    """Drop empty columns at the sides, so a narrow digit like 1 matches however it was cut."""
+    rows = key.split()
+    keep = [c for c in range(len(rows[0])) if any(r[c] == "1" for r in rows)]
+    return " ".join(r[keep[0]:keep[-1] + 1] for r in rows) if keep else key
+
+
+KNOWN = {trim(k): v for k, v in KNOWN.items()}
+
+
+def ink(img, x, y):
+    return img.getpixel((x, y)) < 128
+
+
+def glyphs(png_bytes):
+    """Split an image into glyph bitmaps (tuples of row strings), reduced to the font's own pixel grid."""
+    img = Image.open(io.BytesIO(png_bytes)).convert("L")
+    w, h = img.size
+    cols = [any(ink(img, x, y) for y in range(h)) for x in range(w)]
+    runs, x = [], 0
+    while x < w:
+        if cols[x]:
+            s = x
+            while x < w and cols[x]:
+                x += 1
+            runs.append((s, x))
+        else:
+            x += 1
+    rows_ink = [y for y in range(h) if any(ink(img, x, y) for x in range(w))]
+    if not runs or not rows_ink:
+        return []
+    top, bottom = rows_ink[0], rows_ink[-1] + 1
+    # pixel scale: smallest run of ink along any row or column
+    scale = min(e - s for s, e in runs)
+    for y in range(top, bottom):
+        r = 0
+        for xx in range(w):
+            if ink(img, xx, y):
+                r += 1
+            elif r:
+                scale = min(scale, r); r = 0
+    scale = max(1, scale)
+    out = []
+    for s, e in runs:
+        bits = []
+        for gy in range(top, bottom, scale):
+            bits.append("".join("1" if ink(img, gx + scale // 2, gy + scale // 2) else "0"
+                                for gx in range(s, e, scale)))
+        out.append(tuple(bits))
+    return out
+
+
+def find_points(html):
+    assignment = None
+    for pat in (r"Assignment ID:\s*<code>([^<]+)</code>", r'"assignment"\s*:\s*"([^"]+)"',
+                r"Assignment ID:?\s*([0-9a-f]{12,})"):
+        m = re.search(pat, html)
+        if m:
+            assignment = m.group(1).strip(); break
+    points = []
+    m = re.search(r"const\s*\{\s*type\s*,\s*points\s*\}\s*=\s*(\{.*?\})\s*;?\s*\n", html, re.S)
+    if m:
+        points = json.loads(m.group(1))["points"]
+    else:  # fall back: any JSON objects with a label and a data: PNG
+        for pm in re.finditer(r'\{[^{}]*?"(?:label|date|code)"\s*:\s*"(D\d\d)"[^{}]*?\}', html):
+            try:
+                points.append(json.loads(pm.group(0)))
+            except json.JSONDecodeError:
+                pass
+    norm = []
+    for p in points:
+        label = p.get("label") or p.get("date") or p.get("code")
+        img = next((v for v in p.values() if isinstance(v, str) and v.startswith("data:image")), None)
+        bucket = p.get("bucket")
+        norm.append({"label": label, "img": img, "bucket": bucket})
+    return assignment, norm
+
+
+def fits(value, bucket):
+    return bucket is None or abs(value - bucket * STEP) <= STEP / 2
+
+
+def solve(points):
+    gl = {p["label"]: glyphs(base64.b64decode(p["img"].split(",", 1)[1])) for p in points}
+    keys = lambda g: trim(" ".join(g))
+    # 1) known patterns
+    if all(keys(g) in KNOWN for gs in gl.values() for g in gs):
+        vals = {lab: int("".join(str(KNOWN[keys(g)]) for g in gs)) for lab, gs in gl.items()}
+        if all(fits(vals[p["label"]], p["bucket"]) for p in points):
+            return vals, "known digit patterns"
+    # 2) unknown font: group identical glyphs, then find the digit for each group that fits every bucket
+    groups = sorted({keys(g) for gs in gl.values() for g in gs})
+    if len(groups) > 10:
+        raise SystemExit(f"Found {len(groups)} different glyphs; expected at most 10. Stopping.")
+    fixed = {g: KNOWN[g] for g in groups if g in KNOWN}
+    free = [g for g in groups if g not in fixed]
+    left = [d for d in range(10) if d not in fixed.values()]
+    answers = []
+    for perm in itertools.permutations(left, len(free)):
+        m = {**fixed, **dict(zip(free, perm))}
+        vals = {lab: int("".join(str(m[keys(g)]) for g in gs)) for lab, gs in gl.items()}
+        if all(fits(vals[p["label"]], p["bucket"]) for p in points):
+            answers.append(vals)
+            if len(answers) > 1:
+                break
+    if len(answers) == 1:
+        return answers[0], "glyph groups matched to buckets"
+    raise SystemExit(f"{len(answers)} possible readings; cannot be sure. Stopping.")
+
+
+def main():
+    html = open(sys.argv[1], encoding="utf-8").read()
+    assignment, points = find_points(html)
+    if not assignment or len(points) < 12 or not all(p["img"] for p in points):
+        raise SystemExit(f"Page format not recognised: assignment={bool(assignment)}, points={len(points)}")
+    values, how = solve(points)
+    print(json.dumps({"assignment": assignment, "values": dict(sorted(values.items()))}, indent=2))
+    print(f"read with {how}; all {len(values)} values agree with their heights", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
